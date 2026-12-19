@@ -39,7 +39,8 @@ std::optional<MixxxBeats> MixxxBeats::decode(double sample_rate,
         } else {
             return std::nullopt;
         }
-        if (beats.bpm_ <= 0) {
+        if (!std::isfinite(beats.bpm_) || beats.bpm_ <= 0 ||
+            !std::isfinite(beats.first_marker_)) {
             return std::nullopt;
         }
         return beats;
@@ -54,9 +55,17 @@ std::optional<MixxxBeats> MixxxBeats::decode(double sample_rate,
         for (int32_t frame : map.frames) {
             beats.map_frames_.push_back(static_cast<double>(frame));
         }
-        const double span = beats.map_frames_.back() - beats.map_frames_.front();
-        if (span <= 0) {
+        if (beats.map_frames_.size() < 2) {
             return std::nullopt;
+        }
+        const double span = beats.map_frames_.back() - beats.map_frames_.front();
+        if (!std::isfinite(span) || span <= 0) {
+            return std::nullopt;
+        }
+        for (size_t i = 1; i < beats.map_frames_.size(); ++i) {
+            if (!(beats.map_frames_[i] > beats.map_frames_[i - 1])) {
+                return std::nullopt;
+            }
         }
         beats.bpm_ = 60.0 * sample_rate * static_cast<double>(beats.map_frames_.size() - 1) / span;
         beats.first_marker_ = beats.map_frames_.front();
@@ -67,7 +76,74 @@ std::optional<MixxxBeats> MixxxBeats::decode(double sample_rate,
 }
 
 double MixxxBeats::beat_length() const {
+    if (!std::isfinite(sample_rate_) || !std::isfinite(bpm_) || bpm_ <= 0) {
+        return 0;
+    }
     return sample_rate_ * 60.0 / bpm_;
+}
+
+bool MixxxBeats::usable_beat_length(double length) const {
+    return std::isfinite(length) && length >= 1.0;
+}
+
+long long MixxxBeats::next_beat_index(double frame) const {
+    if (!is_map_) {
+        const double length = beat_length();
+        if (!usable_beat_length(length) || !std::isfinite(frame) ||
+            !std::isfinite(first_marker_)) {
+            return 0;
+        }
+        return static_cast<long long>(std::ceil((frame - first_marker_) / length - 1e-9));
+    }
+    if (map_frames_.size() < 2 || !std::isfinite(frame)) {
+        return 0;
+    }
+    const double adjusted = frame - 1e-6;
+    if (adjusted <= map_frames_.front()) {
+        return 0;
+    }
+    if (adjusted > map_frames_.back()) {
+        const double last_len = map_frames_.back() - map_frames_[map_frames_.size() - 2];
+        if (!usable_beat_length(last_len)) {
+            return static_cast<long long>(map_frames_.size() - 1);
+        }
+        const double extra = std::ceil((frame - map_frames_.back()) / last_len - 1e-9);
+        if (!std::isfinite(extra) || extra < 1.0) {
+            return static_cast<long long>(map_frames_.size());
+        }
+        return static_cast<long long>(map_frames_.size() - 1) + static_cast<long long>(extra);
+    }
+    const auto it = std::lower_bound(map_frames_.begin(), map_frames_.end(), adjusted);
+    return static_cast<long long>(it - map_frames_.begin());
+}
+
+double MixxxBeats::frame_at_beat_index(long long index) const {
+    if (!is_map_) {
+        const double length = beat_length();
+        if (!usable_beat_length(length) || !std::isfinite(first_marker_)) {
+            return first_marker_;
+        }
+        return first_marker_ + static_cast<double>(index) * length;
+    }
+    if (map_frames_.size() < 2) {
+        return 0;
+    }
+    if (index >= 0 && index < static_cast<long long>(map_frames_.size())) {
+        return map_frames_[static_cast<size_t>(index)];
+    }
+    if (index < 0) {
+        const double first_len = map_frames_[1] - map_frames_[0];
+        if (!usable_beat_length(first_len)) {
+            return map_frames_.front();
+        }
+        return map_frames_.front() + static_cast<double>(index) * first_len;
+    }
+    const double last_len = map_frames_.back() - map_frames_[map_frames_.size() - 2];
+    if (!usable_beat_length(last_len)) {
+        return map_frames_.back();
+    }
+    const long long extra = index - static_cast<long long>(map_frames_.size() - 1);
+    return map_frames_.back() + static_cast<double>(extra) * last_len;
 }
 
 double MixxxBeats::beat_length_near(double frame) const {
@@ -88,18 +164,7 @@ double MixxxBeats::beat_length_near(double frame) const {
 }
 
 double MixxxBeats::next_beat_at_or_after(double frame) const {
-    if (!is_map_) {
-        const double length = beat_length();
-        const double n = std::ceil((frame - first_marker_) / length - 1e-9);
-        return first_marker_ + n * length;
-    }
-    auto it = std::lower_bound(map_frames_.begin(), map_frames_.end(), frame - 1e-6);
-    if (it != map_frames_.end()) {
-        return *it;
-    }
-    const double last_len = map_frames_.back() - map_frames_[map_frames_.size() - 2];
-    const double extra = std::ceil((frame - map_frames_.back()) / last_len - 1e-9);
-    return map_frames_.back() + extra * last_len;
+    return frame_at_beat_index(next_beat_index(frame));
 }
 
 double MixxxBeats::prev_beat_before(double frame) const {
@@ -152,44 +217,83 @@ double MixxxBeats::find_n_beats_from(double position, int beats) const {
     if (beats == 0) {
         return position;
     }
-    double pos = next_beat_at_or_after(position);
+    if (!std::isfinite(position)) {
+        return position;
+    }
+    if (!is_map_ && !usable_beat_length(beat_length())) {
+        return position;
+    }
+    if (is_map_ && map_frames_.size() < 2) {
+        return position;
+    }
+
+    // Mixxx findNthBeat: n>0 starts at the next beat at/after position and
+    // advances n-1 more beats. n<0 starts there too, and if position is already
+    // on a beat the negative count is incremented before walking backward.
+    const long long start_index = next_beat_index(position);
     if (beats > 0) {
-        // Mixxx findNthBeat: if n>0, decrement then advance. findNthBeat(pos, 1)
-        // is the next beat at or after pos.
-        for (int i = 1; i < beats; ++i) {
-            pos = next_beat_at_or_after(pos + 1e-4);
-        }
-        return pos;
+        return frame_at_beat_index(start_index + static_cast<long long>(beats) - 1);
     }
-    if (std::fabs(pos - position) <= 1e-6) {
-        // On a beat: Mixxx adds 1 to negative n before iterating.
-        ++beats;
+
+    long long n = beats;
+    const double start_frame = frame_at_beat_index(start_index);
+    if (std::fabs(start_frame - position) <= 1e-6) {
+        ++n;
     }
-    while (beats < 0) {
-        pos = prev_beat_before(pos);
-        ++beats;
-    }
-    return pos;
+    return frame_at_beat_index(start_index + n);
 }
 
 int MixxxBeats::num_beats_in_range(double start, double end) const {
+    if (!std::isfinite(start) || !std::isfinite(end) || end <= start) {
+        return 0;
+    }
+    const double length = beat_length_near(start);
+    if (!usable_beat_length(length)) {
+        return 0;
+    }
+
     double snapped = start;
     const double closest = find_closest_beat(start);
-    const double length = beat_length_near(start);
-    if (length > 0 && std::fabs(closest - start) / length < kSnapEpsilon) {
+    if (std::isfinite(closest) && std::fabs(closest - start) / length < kSnapEpsilon) {
         snapped = closest;
     }
 
-    double last = 0;
-    int i = 1;
-    while (last < end) {
-        last = find_n_beats_from(snapped, i);
-        if (i > 1000000) {
-            break;
-        }
-        ++i;
+    const long long first_index = next_beat_index(snapped);
+    const double first = frame_at_beat_index(first_index);
+    if (!std::isfinite(first) || first >= end) {
+        return 0;
     }
-    return i - 2;
+
+    if (!is_map_) {
+        const double steps = std::ceil((end - first) / length - 1e-9);
+        if (!std::isfinite(steps) || steps <= 0) {
+            return 0;
+        }
+        return static_cast<int>(steps);
+    }
+
+    if (map_frames_.size() < 2) {
+        return 0;
+    }
+    if (end <= map_frames_.back()) {
+        const auto it = std::lower_bound(map_frames_.begin(), map_frames_.end(), end);
+        const long long end_index = static_cast<long long>(it - map_frames_.begin());
+        const long long beats = end_index - first_index;
+        return beats > 0 ? static_cast<int>(beats) : 0;
+    }
+
+    const double last_len = map_frames_.back() - map_frames_[map_frames_.size() - 2];
+    if (!usable_beat_length(last_len)) {
+        return 0;
+    }
+    const double extra = std::ceil((end - map_frames_.back()) / last_len - 1e-9);
+    if (!std::isfinite(extra) || extra < 0) {
+        return 0;
+    }
+    const long long end_index =
+        static_cast<long long>(map_frames_.size() - 1) + static_cast<long long>(extra);
+    const long long beats = end_index - first_index;
+    return beats > 0 ? static_cast<int>(beats) : 0;
 }
 
 bool try_make_engine_beatgrid(const MixxxBeats& beats,

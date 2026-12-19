@@ -74,6 +74,7 @@ std::string usage_text() {
         "                          Default: visible crates (show=1) and user playlists (hidden=0)\n"
         "  --dry-run               Scan and print the plan without writing anything\n"
         "  --no-waveforms          Skip waveform decoding (metadata, cues, beatgrids only)\n"
+        "  --quiet, -q             Suppress live progress output on stderr\n"
         "  --help                  Show this help\n"
         "  --version               Show version\n"
         "\n"
@@ -96,6 +97,8 @@ Options parse_args(int argc, char** argv) {
             opt.dry_run = true;
         } else if (arg == "--no-waveforms") {
             opt.no_waveforms = true;
+        } else if (arg == "--quiet" || arg == "-q") {
+            opt.quiet = true;
         } else if (arg == "--mixxx-db") {
             opt.mixxx_db = require_value(argc, argv, i, arg);
             mixxx_db_set = true;

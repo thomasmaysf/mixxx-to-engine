@@ -9,6 +9,7 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -144,14 +145,30 @@ djinterop::engine::engine_schema parse_schema(const std::string& text) {
 
 void write_engine_library(const Options& options,
                           const ExportPlan& plan,
-                          ExportStats& stats) {
+                          ExportStats& stats,
+                          Progress& progress) {
     const auto schema = parse_schema(options.schema);
     const auto temp_root = make_temp_dir();
     const auto temp_library = temp_root / "Engine Library";
     std::filesystem::create_directories(temp_library);
 
+    progress.stage("Writing Engine Library database");
+
     auto db = djinterop::engine::create_database(temp_library, schema);
     std::unordered_map<int64_t, djinterop::track> exported;
+    const int total_tracks = static_cast<int>(plan.tracks.size());
+    int written = 0;
+    int waveforms_written = 0;
+    int beatgrids_written = 0;
+    int cues_written = 0;
+
+    auto write_progress_text = [&]() {
+        std::ostringstream out;
+        out << "Writing Engine Library database: " << written << "/" << total_tracks
+            << " written, " << waveforms_written << " waveforms, " << beatgrids_written
+            << " beatgrids, " << cues_written << " cues";
+        return out.str();
+    };
 
     for (const auto& item : plan.tracks) {
         const auto& src = *item.mixxx;
@@ -246,7 +263,38 @@ void write_engine_library(const Options& options,
         }
 
         exported.emplace(src.id, db.create_track(snapshot));
+        ++written;
+        if (!snapshot.waveform.empty()) {
+            ++waveforms_written;
+        }
+        if (!snapshot.beatgrid.empty()) {
+            ++beatgrids_written;
+        }
+        bool wrote_cues = false;
+        for (const auto& hot : snapshot.hot_cues) {
+            if (hot) {
+                wrote_cues = true;
+                break;
+            }
+        }
+        if (!wrote_cues) {
+            for (const auto& loop : snapshot.loops) {
+                if (loop) {
+                    wrote_cues = true;
+                    break;
+                }
+            }
+        }
+        if (wrote_cues) {
+            ++cues_written;
+        }
+
+        const bool milestone = (written % 500 == 0) && written != total_tracks;
+        progress.update(write_progress_text(), milestone);
     }
+    progress.finish(write_progress_text());
+
+    progress.stage("Writing crates and playlists");
 
     const bool nested_crates = db.supports_feature(djinterop::feature::supports_nested_crates);
     const bool nested_playlists = db.supports_feature(djinterop::feature::supports_nested_playlists);
@@ -307,6 +355,7 @@ void write_engine_library(const Options& options,
     // Drop the high-level handle before touching the SQLite file on disk.
     db = djinterop::engine::create_temporary_database(schema);
 
+    progress.stage("Running integrity verification");
     const auto temp_mdb = temp_library / "Database2" / "m.db";
     checkpoint_db(temp_mdb);
     verify_engine_db(temp_library);
@@ -316,6 +365,7 @@ void write_engine_library(const Options& options,
     const auto dest_mdb = dest_db2 / "m.db";
     std::filesystem::create_directories(dest_db2);
 
+    progress.stage("Running atomic swap / backup");
     if (std::filesystem::exists(dest_mdb)) {
         const auto stamp = std::to_string(
             std::chrono::system_clock::now().time_since_epoch().count());
@@ -341,6 +391,7 @@ void write_engine_library(const Options& options,
 
     verify_engine_db(dest_library);
     std::filesystem::remove_all(temp_root);
+    progress.finish("Engine Library database written and verified");
 }
 
 }  // namespace mte

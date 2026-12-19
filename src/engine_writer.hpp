@@ -3,6 +3,7 @@
 #include "cli.hpp"
 #include "mixxx_reader.hpp"
 #include "path_mapper.hpp"
+#include "progress.hpp"
 
 #include <djinterop/engine/engine_schema.hpp>
 
@@ -50,6 +51,7 @@ struct ExportStats {
 djinterop::engine::engine_schema parse_schema(const std::string& text);
 void write_engine_library(const Options& options,
                           const ExportPlan& plan,
-                          ExportStats& stats);
+                          ExportStats& stats,
+                          Progress& progress);
 
 }  // namespace mte

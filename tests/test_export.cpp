@@ -2,16 +2,21 @@
 #include "engine_writer.hpp"
 #include "export_job.hpp"
 #include "fixture.hpp"
+#include "path_mapper.hpp"
 #include "sqlite_util.hpp"
 
 #include <djinterop/djinterop.hpp>
 
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/wait.h>
+#include <vector>
 
 namespace {
 
@@ -31,6 +36,39 @@ std::string read_file(const std::filesystem::path& path) {
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
+std::string shell_quote(const std::string& value) {
+    std::string out = "'";
+    for (char c : value) {
+        if (c == '\'') {
+            out += "'\\''";
+        } else {
+            out += c;
+        }
+    }
+    out += "'";
+    return out;
+}
+
+int run_cli(const std::vector<std::string>& args,
+            const std::filesystem::path& stdout_path,
+            const std::filesystem::path& stderr_path) {
+    std::ostringstream cmd;
+    cmd << shell_quote(MIXXX_TO_ENGINE_BIN);
+    for (const auto& arg : args) {
+        cmd << ' ' << shell_quote(arg);
+    }
+    cmd << " >" << shell_quote(stdout_path.string())
+        << " 2>" << shell_quote(stderr_path.string());
+    const int status = std::system(cmd.str().c_str());
+    if (status == -1) {
+        return -1;
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    return 1;
+}
+
 }  // namespace
 
 int main() {
@@ -41,6 +79,56 @@ int main() {
     const auto dest_mp3_before = read_file(paths.dest_root / "Mp3" / "beta.mp3");
     const auto mixxx_before = std::filesystem::file_size(paths.mixxx_db);
     const auto mixxx_mtime = std::filesystem::last_write_time(paths.mixxx_db);
+
+    expect(mte::usage_text().find("--quiet") != std::string::npos, "help documents --quiet");
+    expect(mte::usage_text().find("-q") != std::string::npos, "help documents -q");
+
+    {
+        char arg0[] = "mixxx-to-engine";
+        char source[] = "--source-root";
+        char source_val[] = "/tmp/source";
+        char dest[] = "--dest-root";
+        char dest_val[] = "/tmp/dest";
+        char quiet[] = "--quiet";
+        char* argv[] = {arg0, source, source_val, dest, dest_val, quiet};
+        const auto parsed = mte::parse_args(6, argv);
+        expect(parsed.quiet, "parse --quiet");
+    }
+    {
+        char arg0[] = "mixxx-to-engine";
+        char source[] = "--source-root";
+        char source_val[] = "/tmp/source";
+        char dest[] = "--dest-root";
+        char dest_val[] = "/tmp/dest";
+        char quiet[] = "-q";
+        char* argv[] = {arg0, source, source_val, dest, dest_val, quiet};
+        const auto parsed = mte::parse_args(6, argv);
+        expect(parsed.quiet, "parse -q");
+    }
+
+    {
+        mte::PathMapper mapper(paths.source_root, paths.dest_root);
+        std::string reason;
+        auto mapped = mapper.map_track_path(paths.source_root / "Lossless" / "alpha.flac", reason);
+        expect(mapped.has_value(), "mapper finds dest flac");
+        if (mapped) {
+            expect(mapped->engine_relative_path == "../Lossless/alpha.flac",
+                   "mapper engine relative path");
+        }
+        mapped = mapper.map_track_path(paths.source_root / "Lossy" / "missing.ogg", reason);
+        expect(!mapped.has_value(), "mapper skips missing dest file");
+        mapped = mapper.map_track_path("/tmp/outside/track.flac", reason);
+        expect(!mapped.has_value(), "mapper skips path outside source root");
+
+        const auto dest_only = paths.dest_root / "Lossless" / "dest-only.flac";
+        {
+            std::ofstream out(dest_only, std::ios::binary);
+            out << "FAKEAUDIO:dest-only";
+        }
+        mapped = mapper.map_track_path(paths.source_root / "Lossless" / "dest-only.flac", reason);
+        expect(mapped.has_value(), "mapper uses dest exists() without requiring the source file");
+        std::filesystem::remove(dest_only);
+    }
 
     // Seed an existing Engine DB so backup/swap is exercised.
     {
@@ -61,12 +149,14 @@ int main() {
     dry.dest_root = paths.dest_root;
     dry.schema = "3.0.0";
     dry.dry_run = true;
+    dry.quiet = true;
     expect(mte::run_export(dry) == 0, "dry-run succeeds");
     expect(read_file(paths.dest_root / "Lossless" / "alpha.flac") == dest_flac_before,
            "dry-run leaves dest audio untouched");
 
     mte::Options opt = dry;
     opt.dry_run = false;
+    opt.quiet = true;
     expect(mte::run_export(opt) == 0, "export succeeds");
 
     expect(read_file(paths.dest_root / "Lossless" / "alpha.flac") == dest_flac_before,
@@ -183,6 +273,64 @@ int main() {
         }
     }
     expect(found_backup, "existing m.db was backed up");
+
+    const auto cli_out = root / "cli-stdout.txt";
+    const auto cli_err = root / "cli-stderr.txt";
+    const std::vector<std::string> dry_args = {
+        "--mixxx-db", paths.mixxx_db.string(),
+        "--analysis-dir", paths.analysis_dir.string(),
+        "--source-root", paths.source_root.string(),
+        "--dest-root", paths.dest_root.string(),
+        "--dry-run",
+    };
+    expect(run_cli(dry_args, cli_out, cli_err) == 0, "CLI dry-run succeeds");
+    const auto dry_err = read_file(cli_err);
+    const auto dry_out = read_file(cli_out);
+    expect(dry_err.find("Snapshotting and reading mixxxdb.sqlite") != std::string::npos,
+           "dry-run reports snapshot/read progress");
+    expect(dry_err.find("Loaded ") != std::string::npos &&
+               dry_err.find(" tracks, ") != std::string::npos,
+           "dry-run reports loaded track/crate/playlist counts");
+    expect(dry_err.find("Scanning and mapping tracks") != std::string::npos,
+           "dry-run reports scan/map progress");
+    expect(dry_out.find("Dry run summary") != std::string::npos,
+           "dry-run summary stays on stdout");
+
+    auto quiet_args = dry_args;
+    quiet_args.push_back("--quiet");
+    expect(run_cli(quiet_args, cli_out, cli_err) == 0, "CLI --quiet dry-run succeeds");
+    expect(read_file(cli_err).find("Snapshotting") == std::string::npos,
+           "--quiet suppresses progress on stderr");
+    expect(read_file(cli_out).find("Dry run summary") != std::string::npos,
+           "--quiet still prints the stdout summary");
+
+    quiet_args.back() = "-q";
+    expect(run_cli(quiet_args, cli_out, cli_err) == 0, "CLI -q dry-run succeeds");
+    expect(read_file(cli_err).find("Scanning and mapping") == std::string::npos,
+           "-q suppresses scan progress");
+
+    const std::vector<std::string> export_args = {
+        "--mixxx-db", paths.mixxx_db.string(),
+        "--analysis-dir", paths.analysis_dir.string(),
+        "--source-root", paths.source_root.string(),
+        "--dest-root", paths.dest_root.string(),
+    };
+    expect(run_cli(export_args, cli_out, cli_err) == 0, "CLI export succeeds");
+    const auto export_err = read_file(cli_err);
+    expect(export_err.find("Writing Engine Library database") != std::string::npos,
+           "export reports database write progress");
+    expect(export_err.find("Writing crates and playlists") != std::string::npos,
+           "export reports crate/playlist write stage");
+    expect(export_err.find("Running integrity verification") != std::string::npos,
+           "export reports integrity verification");
+    expect(export_err.find("Running atomic swap / backup") != std::string::npos,
+           "export reports atomic swap/backup");
+
+    auto quiet_export = export_args;
+    quiet_export.push_back("--quiet");
+    expect(run_cli(quiet_export, cli_out, cli_err) == 0, "CLI --quiet export succeeds");
+    expect(read_file(cli_err).find("Writing Engine Library database") == std::string::npos,
+           "--quiet suppresses export progress");
 
     if (g_failures != 0) {
         std::cerr << g_failures << " test(s) failed\n";

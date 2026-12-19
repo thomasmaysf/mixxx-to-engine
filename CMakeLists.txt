@@ -34,6 +34,7 @@ add_library(mixxx_to_engine_lib
     src/beats.cpp
     src/waveform.cpp
     src/path_mapper.cpp
+    src/progress.cpp
     src/mixxx_reader.cpp
     src/engine_writer.cpp
     src/export_job.cpp

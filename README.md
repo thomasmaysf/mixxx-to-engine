@@ -45,6 +45,8 @@ Close Mixxx if you want a fully quiescent library, but the exporter opens `mixxx
 
 If Mixxx is installed from a distro package rather than Flatpak, omit `--mixxx-db` and the tool will fall back to `~/.mixxx/mixxxdb.sqlite`.
 
+While it runs, the tool prints live stage progress to stderr: snapshot/read of `mixxxdb.sqlite`, mapping tracks against `--dest-root`, writing the Engine database, then integrity verification and the atomic swap. Use `--quiet` / `-q` to hide that progress. Root paths are normalized once; each track then does a single destination `exists()` check so a large USB library can be scanned quickly.
+
 Useful flags:
 
 | Flag | Meaning |
@@ -55,8 +57,9 @@ Useful flags:
 | `--dest-root <dir>` | Drive root that already contains the same relative folders. |
 | `--schema <version>` | Engine schema. Default `3.0.0` (Engine OS 4.1–4.2). Use `3.0.1` for Engine OS 4.3.x. |
 | `--crates <name,...>` | Export only the named crates and/or playlists. |
-| `--dry-run` | Print the plan without writing `m.db`. |
+| `--dry-run` | Print the plan without writing `m.db`. Snapshot, read, and scan progress still go to stderr. |
 | `--no-waveforms` | Skip waveform conversion for a faster metadata/cues/beatgrid export. |
+| `--quiet`, `-q` | Suppress live progress output on stderr. The final summary still prints on stdout. |
 | `--help` | Show usage. |
 
 Preview first:

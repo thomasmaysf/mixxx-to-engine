@@ -4,6 +4,7 @@
 #include "engine_writer.hpp"
 #include "mixxx_reader.hpp"
 #include "path_mapper.hpp"
+#include "progress.hpp"
 #include "sqlite_util.hpp"
 #include "waveform.hpp"
 
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -61,6 +63,13 @@ void print_summary(const ExportPlan& plan, const ExportStats& stats, bool dry_ru
     }
 }
 
+std::string scan_progress_text(int scanned, int total, int mapped, int skipped) {
+    std::ostringstream out;
+    out << "Scanning and mapping tracks: " << scanned << "/" << total
+        << " scanned, " << mapped << " mapped, " << skipped << " skipped";
+    return out.str();
+}
+
 }  // namespace
 
 int run_export(const Options& options) {
@@ -74,6 +83,9 @@ int run_export(const Options& options) {
         throw std::runtime_error("--dest-root is not a directory: " + options.dest_root.string());
     }
     parse_schema(options.schema);
+
+    Progress progress(options.quiet);
+    progress.stage("Snapshotting and reading mixxxdb.sqlite");
 
     const auto snapshot = std::filesystem::temp_directory_path() /
                           ("mixxx-to-engine-snapshot-" +
@@ -89,6 +101,13 @@ int run_export(const Options& options) {
         throw;
     }
     std::filesystem::remove(snapshot);
+
+    {
+        std::ostringstream loaded;
+        loaded << "Loaded " << library.tracks.size() << " tracks, " << library.crates.size()
+               << " crates, " << library.playlists.size() << " playlists";
+        progress.finish(loaded.str());
+    }
 
     if (library.schema_version != 0 && library.schema_version != 39) {
         std::cerr << "warning: Mixxx schema version is " << library.schema_version
@@ -123,49 +142,65 @@ int run_export(const Options& options) {
         allowed_ids.insert(playlist.track_ids.begin(), playlist.track_ids.end());
     }
 
+    const PathMapper mapper(options.source_root, options.dest_root);
+    const int total_tracks = static_cast<int>(library.tracks.size());
+    int scanned = 0;
+    int mapped_count = 0;
+    int skipped_count = 0;
+    progress.stage("Scanning and mapping tracks against --dest-root");
+
     for (const auto& track : library.tracks) {
+        ++scanned;
         if (filtered && allowed_ids.find(track.id) == allowed_ids.end()) {
             plan.skipped.push_back({track.location, "not in selected crates/playlists"});
-            continue;
-        }
-        std::string reason;
-        auto mapped = map_track_path(track.location, options.source_root, options.dest_root, reason);
-        if (!mapped) {
-            plan.skipped.push_back({track.location, reason});
-            continue;
-        }
-        ExportTrack item;
-        item.mixxx = &track;
-        item.mapped = *mapped;
-        const double sample_rate = track.samplerate > 0 ? track.samplerate : 44100.0;
-        const auto frames = static_cast<int64_t>(track.duration_sec * sample_rate);
-        if (auto beats = MixxxBeats::decode(sample_rate, track.beats_version, track.beats)) {
-            std::vector<djinterop::beatgrid_marker> grid;
-            std::optional<double> cue;
-            for (const auto& c : track.cues) {
-                if (c.type == 2 && c.position_frames >= 0) {
-                    cue = c.position_frames;
+            ++skipped_count;
+        } else {
+            std::string reason;
+            auto mapped = mapper.map_track_path(track.location, reason);
+            if (!mapped) {
+                plan.skipped.push_back({track.location, reason});
+                ++skipped_count;
+            } else {
+                ExportTrack item;
+                item.mixxx = &track;
+                item.mapped = *mapped;
+                const double sample_rate = track.samplerate > 0 ? track.samplerate : 44100.0;
+                const auto frames = static_cast<int64_t>(track.duration_sec * sample_rate);
+                if (auto beats = MixxxBeats::decode(sample_rate, track.beats_version, track.beats)) {
+                    std::vector<djinterop::beatgrid_marker> grid;
+                    std::optional<double> cue;
+                    for (const auto& c : track.cues) {
+                        if (c.type == 2 && c.position_frames >= 0) {
+                            cue = c.position_frames;
+                        }
+                    }
+                    item.has_beatgrid = try_make_engine_beatgrid(*beats, cue, frames, grid);
                 }
+                for (const auto& c : track.cues) {
+                    if ((c.type == 1 || c.type == 4) && c.hotcue >= 0 && c.position_frames >= 0) {
+                        item.has_cues = true;
+                    }
+                }
+                if (!options.no_waveforms) {
+                    std::optional<int> analysis_id = track.waveform_analysis_id;
+                    if (!analysis_id) {
+                        analysis_id = track.wavesummary_analysis_id;
+                    }
+                    if (analysis_id) {
+                        const auto path = options.analysis_dir / std::to_string(*analysis_id);
+                        item.has_waveform = std::filesystem::exists(path);
+                    }
+                }
+                plan.tracks.push_back(item);
+                ++mapped_count;
             }
-            item.has_beatgrid = try_make_engine_beatgrid(*beats, cue, frames, grid);
         }
-        for (const auto& c : track.cues) {
-            if ((c.type == 1 || c.type == 4) && c.hotcue >= 0 && c.position_frames >= 0) {
-                item.has_cues = true;
-            }
-        }
-        if (!options.no_waveforms) {
-            std::optional<int> analysis_id = track.waveform_analysis_id;
-            if (!analysis_id) {
-                analysis_id = track.wavesummary_analysis_id;
-            }
-            if (analysis_id) {
-                const auto path = options.analysis_dir / std::to_string(*analysis_id);
-                item.has_waveform = std::filesystem::exists(path);
-            }
-        }
-        plan.tracks.push_back(item);
+
+        const bool milestone = (scanned % 1000 == 0) && scanned != total_tracks;
+        progress.update(scan_progress_text(scanned, total_tracks, mapped_count, skipped_count),
+                        milestone);
     }
+    progress.finish(scan_progress_text(scanned, total_tracks, mapped_count, skipped_count));
 
     // plan.tracks holds pointers into library.tracks; keep library alive.
 
@@ -175,7 +210,7 @@ int run_export(const Options& options) {
     }
 
     ExportStats stats;
-    write_engine_library(options, plan, stats);
+    write_engine_library(options, plan, stats, progress);
     stats.tracks_exported = static_cast<int>(plan.tracks.size());
     for (const auto& track : plan.tracks) {
         stats.tracks_with_beatgrids += track.has_beatgrid ? 1 : 0;

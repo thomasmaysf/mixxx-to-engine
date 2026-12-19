@@ -33,6 +33,9 @@ private:
     double beat_length_near(double frame) const;
     double next_beat_at_or_after(double frame) const;
     double prev_beat_before(double frame) const;
+    bool usable_beat_length(double length) const;
+    long long next_beat_index(double frame) const;
+    double frame_at_beat_index(long long index) const;
 };
 
 bool try_make_engine_beatgrid(const MixxxBeats& beats,

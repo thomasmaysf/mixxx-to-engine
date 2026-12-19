@@ -16,6 +16,7 @@ struct Options {
     std::vector<std::string> crate_filter;
     bool dry_run = false;
     bool no_waveforms = false;
+    bool quiet = false;
     bool help = false;
     bool version = false;
 };
